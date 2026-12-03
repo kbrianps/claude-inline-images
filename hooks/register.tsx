@@ -139,6 +139,41 @@ export const register: Register = on => {
     )
   })
 
+  // An expanded group (--verbose, or ctrl+o outside fullscreen) draws each call as its own
+  // ToolUse row with the result inline, and no ToolResult is raised for it: draw the PNG
+  // under that row. Rows of a collapsed group and standalone results are handled above and below.
+  on('ui.render', { component: 'ToolUse' }, async ($, e, next) => {
+    const { tool, isExpanded, isRunning, isErrored, isInterrupted } = e.props
+    if (e.surface !== 'terminal' || tool !== 'Read' || !isExpanded || isRunning || isErrored || isInterrupted) {
+      return next(e)
+    }
+
+    const path = (e.props.input as { file_path?: string } | undefined)?.file_path
+    const image = readImage(e.props.output, path)
+    if (!image) return next(e)
+
+    const row = await next(e)
+    const viewportColumns = e.viewport?.columns ?? READ_MAX_COLUMNS + MARGIN
+    const maxColumns = Math.max(10, Math.min(READ_MAX_COLUMNS, viewportColumns - MARGIN))
+    const box = boxFor(image.size, maxColumns, READ_MAX_ROWS)
+    const name = path?.split('/').pop() ?? 'image.png'
+    const { Box, Text, Image, Link } = $.ui.resolve(e)
+
+    return (
+      <Box flexDirection="column" gap={1}>
+        {row}
+        <Box flexDirection="column" gap={1} marginLeft={2}>
+          <Image source={{ png: image.base64 }} columns={box.columns} rows={box.rows} alt={`[image] ${name}`} />
+          {path ? (
+            <Text dimColor>
+              <Link href={fileUrl(path)} label={path} />
+            </Text>
+          ) : null}
+        </Box>
+      </Box>
+    )
+  })
+
   on('tool.call', { tool: 'Read' }, ($, e, next) => {
     readPaths.set(e.tool_use_id, e.file_path)
     if (readPaths.size > READ_PATHS_LIMIT) {
