@@ -133,3 +133,39 @@ test('leaves an expanded group and a JPEG read to the engine', async ($, on) => 
     await ui.unmount()
   }
 })
+
+const row = (type: string, isExpanded: boolean) =>
+  ({
+    plugin: 'inline-images',
+    component: 'ToolUse',
+    requestId: 'toolu_4',
+    surface: 'terminal',
+    props: {
+      tool_use_id: 'toolu_4',
+      tool: 'Read',
+      input: { file_path: '/tmp/test.png' },
+      isRunning: false,
+      isErrored: false,
+      isInterrupted: false,
+      isExpanded,
+      output: read(type).props.output,
+    },
+  }) as const
+
+test('draws a PNG under a Read row of an expanded group (--verbose)', async ($, on) => {
+  engine(on)
+  const ui = await $.ui.mount(row('image/png', true))
+
+  expect(await ui.find({ type: 'Image' })).toBeTruthy()
+  expect((await ui.find({ type: 'Text', text: /engine/ }))?.text).toBe('engine')
+  await ui.unmount()
+})
+
+test('leaves a collapsed Read row and a JPEG row to the engine', async ($, on) => {
+  engine(on)
+  for (const mounted of [row('image/png', false), row('image/jpeg', true)]) {
+    const ui = await $.ui.mount(mounted)
+    expect(await ui.find({ type: 'Image' })).toBeFalsy()
+    await ui.unmount()
+  }
+})
