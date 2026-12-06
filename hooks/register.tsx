@@ -106,19 +106,36 @@ const run = async ($: EngineInterface, argv: string[]) => {
   return stdout
 }
 
-// Width over height from the root <svg> tag: absolute width/height first, else the viewBox.
-const svgAspect = (text: string): number | null => {
-  const tag = /<svg\b[^>]*>/i.exec(text)?.[0]
-  if (!tag) return null
+// Quick Look lays an SVG out at its own CSS size on a 300 px square, top left, clipping
+// what overflows, and scales that square to the thumbnail.
+const QUICK_LOOK_SQUARE = 300
 
+// The SVG with its root sized to fill the square along its longer side, and its aspect
+// (width over height, from absolute width/height, else the viewBox); null when it has neither.
+const fitSvg = (text: string): { svg: string; aspect: number } | null => {
+  const match = /<svg\b[^>]*>/i.exec(text)
+  if (!match) return null
+
+  const tag = match[0]
   const attr = (name: string) => new RegExp(`\\s${name}\\s*=\\s*["']([^"']*)["']`, 'i').exec(tag)?.[1]?.trim()
   const length = (value?: string) => (value && /^[\d.]+(px)?$/.test(value) ? parseFloat(value) : 0)
   const width = length(attr('width'))
   const height = length(attr('height'))
-  if (width > 0 && height > 0) return width / height
-
   const [, , boxWidth = 0, boxHeight = 0] = (attr('viewBox') ?? '').split(/[\s,]+/).map(Number)
-  return boxWidth > 0 && boxHeight > 0 ? boxWidth / boxHeight : null
+
+  const hasSize = width > 0 && height > 0
+  const hasBox = boxWidth > 0 && boxHeight > 0
+  if (!hasSize && !hasBox) return null
+
+  const aspect = hasSize ? width / height : boxWidth / boxHeight
+  const viewBox = hasBox ? attr('viewBox') : `0 0 ${width} ${height}`
+  const [fitWidth, fitHeight] =
+    aspect >= 1 ? [QUICK_LOOK_SQUARE, QUICK_LOOK_SQUARE / aspect] : [QUICK_LOOK_SQUARE * aspect, QUICK_LOOK_SQUARE]
+  const sized = tag
+    .replace(/\s(width|height|viewBox)\s*=\s*("[^"]*"|'[^']*')/gi, '')
+    .replace(/^<svg\b/i, `<svg width="${fitWidth}" height="${fitHeight}" viewBox="${viewBox}"`)
+
+  return { svg: text.slice(0, match.index) + sized + text.slice(match.index + tag.length), aspect }
 }
 
 const convertToPng = async ($: EngineInterface, path: string): Promise<TPng | null> => {
@@ -131,20 +148,19 @@ const convertToPng = async ($: EngineInterface, path: string): Promise<TPng | nu
 
   try {
     if (SVG.test(path)) {
-      const aspect = svgAspect(await $.fs.read(path))
-      await run($, ['qlmanage', '-t', '-s', String(CONVERT_EDGE), '-o', dir, path])
-      const square = `${dir}/${path.split('/').pop()}.png`
-      // Quick Look pads the picture to a white square: a wide one at the top, a tall one
-      // centred across. sips reads a crop offset of 0 as none and centres, hence the 1.
-      if (aspect && aspect >= 1) {
-        const rows = String(Math.max(1, Math.round(CONVERT_EDGE / aspect)))
-        await run($, ['sips', '-c', rows, String(CONVERT_EDGE), '--cropOffset', '1', '0', square, '--out', out])
-      } else if (aspect) {
-        const columns = String(Math.max(1, Math.round(CONVERT_EDGE * aspect)))
-        await run($, ['sips', '-c', String(CONVERT_EDGE), columns, square, '--out', out])
-      } else {
-        await run($, ['mv', square, out])
-      }
+      const fitted = fitSvg(await $.fs.read(path))
+      if (!fitted) return null
+
+      const source = `${dir}/picture.svg`
+      await $.fs.write(source, fitted.svg)
+      await run($, ['qlmanage', '-t', '-s', String(CONVERT_EDGE), '-o', dir, source])
+
+      // Cut the picture out of the white square, from the top left. sips centres a crop
+      // whose offsets are both 0, hence the 1 (one row of pixels).
+      const { aspect } = fitted
+      const rows = aspect >= 1 ? Math.round(CONVERT_EDGE / aspect) : CONVERT_EDGE
+      const columns = aspect >= 1 ? CONVERT_EDGE : Math.round(CONVERT_EDGE * aspect)
+      await run($, ['sips', '-c', String(Math.max(1, rows)), String(Math.max(1, columns)), '--cropOffset', '1', '0', `${source}.png`, '--out', out])
     } else {
       const probe = await run($, ['sips', '-g', 'pixelWidth', '-g', 'pixelHeight', path])
       const edge = Math.max(...[/pixelWidth: (\d+)/, /pixelHeight: (\d+)/].map(pattern => Number(pattern.exec(probe)?.[1] ?? 0)))

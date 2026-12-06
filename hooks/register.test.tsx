@@ -207,8 +207,9 @@ test('keeps the full path under a lone read', async ($, on) => {
 const SVG_TEXT = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 150"><rect width="300" height="150"/></svg>'
 
 // The host the converter talks to: macOS by default, every command succeeding unless `fail`.
-const host = (on: On, { sysname = 'Darwin', fail = false } = {}) => {
+const host = (on: On, { sysname = 'Darwin', fail = false, svg = SVG_TEXT } = {}) => {
   const runs: string[][] = []
+  const writes: string[] = []
   on('ui.log', () => ({ value: undefined }))
   on('session.machine', () => ({ value: { sysname, release: '25.6.0', machine: 'arm64', packageManagers: [], runtimes: [] } }))
   on('process.hookEnv', () => ({ value: { CLAUDE_PLUGIN_DATA: '/data' } }))
@@ -218,9 +219,13 @@ const host = (on: On, { sysname = 'Darwin', fail = false } = {}) => {
     const stdout = e.argv[1] === '-g' ? '  pixelWidth: 4000\n  pixelHeight: 3000\n' : ''
     return { value: { exitCode: failed ? 1 : 0, stdout, stderr: failed ? 'no' : '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
-  on('fs.read', ($, e) => ({ value: e.as === 'bytes' ? { base64: TINY_PNG } : SVG_TEXT }))
-  on('fs.stat', () => ({ value: { kind: 'file', size: SVG_TEXT.length, mtimeMs: 1, isLink: false } as const }))
-  return runs
+  on('fs.read', ($, e) => ({ value: e.as === 'bytes' ? { base64: TINY_PNG } : svg }))
+  on('fs.write', ($, e) => {
+    writes.push(e.text)
+    return { value: undefined }
+  })
+  on('fs.stat', () => ({ value: { kind: 'file', size: svg.length, mtimeMs: 1, isLink: false } as const }))
+  return Object.assign(runs, { writes })
 }
 
 const groupOf = (...calls: ReturnType<typeof call>[]) => {
@@ -245,15 +250,28 @@ test('converts a JPEG read with sips, shrunk to 800 px, and draws it', async ($,
   await ui.unmount()
 })
 
-test('renders an SVG read with Quick Look, cropped to its own aspect', async ($, on) => {
+test('renders a wide SVG read with Quick Look, fitted to its square and cropped', async ($, on) => {
   engine(on)
-  const runs = host(on)
+  const runs = host(on, { svg: '<svg xmlns="http://www.w3.org/2000/svg" width="240" height="120"><rect/></svg>' })
   const ui = await $.ui.mount(groupOf(svgRead('s1', '/tmp/logo-1.svg')))
 
   expect(await ui.find({ type: 'Image' })).toBeTruthy()
-  expect(runs.some(argv => argv[0] === 'qlmanage' && argv.includes('/tmp/logo-1.svg'))).toBe(true)
+  expect(runs.writes[0]).toContain('<svg width="300" height="150" viewBox="0 0 240 120" xmlns=')
+  expect(runs.some(argv => argv[0] === 'qlmanage' && argv.at(-1)?.endsWith('/picture.svg'))).toBe(true)
   const crop = runs.find(argv => argv[0] === 'sips' && argv[1] === '-c')
-  expect(crop?.slice(0, 6)).toEqual(['sips', '-c', '400', '800', '--cropOffset', '1'])
+  expect(crop?.slice(0, 7)).toEqual(['sips', '-c', '400', '800', '--cropOffset', '1', '0'])
+  await ui.unmount()
+})
+
+test('fits a tall viewBox-only SVG along its height', async ($, on) => {
+  engine(on)
+  const runs = host(on, { svg: '<svg viewBox="0 0 100 400" xmlns="http://www.w3.org/2000/svg"><rect/></svg>' })
+  const ui = await $.ui.mount(groupOf(svgRead('s3', '/tmp/tall-3.svg')))
+
+  expect(await ui.find({ type: 'Image' })).toBeTruthy()
+  expect(runs.writes[0]).toContain('<svg width="75" height="300" viewBox="0 0 100 400" xmlns=')
+  const crop = runs.find(argv => argv[0] === 'sips' && argv[1] === '-c')
+  expect(crop?.slice(0, 4)).toEqual(['sips', '-c', '800', '200'])
   await ui.unmount()
 })
 
