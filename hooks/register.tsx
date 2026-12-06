@@ -12,6 +12,7 @@ const READ_MAX_COLUMNS = 40
 const READ_MAX_ROWS = 15
 const READ_PATHS_LIMIT = 200
 const MARGIN = 4
+const GRID_GAP = 2
 const CELL_RATIO = 2
 const MAX_READ_BYTES = 4 * 1024 * 1024
 const MAX_INLINE_BYTES = 2 * 1024 * 1024
@@ -117,24 +118,30 @@ export const register: Register = on => {
     const maxColumns = Math.max(10, Math.min(READ_MAX_COLUMNS, viewportColumns - MARGIN))
     const { Box, Text, Image, Link } = $.ui.resolve(e)
 
+    // Several reads in one group sit side by side and wrap to the next row when the
+    // terminal runs out of columns; each tile is labelled with its file name only.
+    const isGrid = images.length > 1
+
     return (
       <Box flexDirection="column" gap={1}>
         {line}
-        {images.map((image, index) => {
-          const box = boxFor(image.size, maxColumns, READ_MAX_ROWS)
-          const name = image.path?.split('/').pop() ?? 'image.png'
+        <Box flexDirection="row" flexWrap="wrap" alignItems="flex-start" columnGap={GRID_GAP} rowGap={1} marginLeft={2}>
+          {images.map((image, index) => {
+            const box = boxFor(image.size, maxColumns, READ_MAX_ROWS)
+            const name = image.path?.split('/').pop() ?? 'image.png'
 
-          return (
-            <Box key={`${index}:${image.path ?? ''}`} flexDirection="column" gap={1} marginLeft={2}>
-              <Image source={{ png: image.base64 }} columns={box.columns} rows={box.rows} alt={`[image] ${name}`} />
-              {image.path ? (
-                <Text dimColor>
-                  <Link href={fileUrl(image.path)} label={image.path} />
-                </Text>
-              ) : null}
-            </Box>
-          )
-        })}
+            return (
+              <Box key={`${index}:${image.path ?? ''}`} flexDirection="column" gap={1} width={isGrid ? box.columns : undefined}>
+                <Image source={{ png: image.base64 }} columns={box.columns} rows={box.rows} alt={`[image] ${name}`} />
+                {image.path ? (
+                  <Text dimColor wrap={isGrid ? 'truncate-middle' : undefined}>
+                    <Link href={fileUrl(image.path)} label={isGrid ? name : image.path} />
+                  </Text>
+                ) : null}
+              </Box>
+            )
+          })}
+        </Box>
       </Box>
     )
   })

@@ -169,3 +169,37 @@ test('leaves a collapsed Read row and a JPEG row to the engine', async ($, on) =
     await ui.unmount()
   }
 })
+
+const call = (id: string, file_path: string) => ({
+  tool_use_id: id,
+  tool: 'Read',
+  input: { file_path },
+  isRunning: false,
+  isErrored: false,
+  isInterrupted: false,
+  output: read('image/png').props.output,
+})
+
+test('lays several reads of one group side by side, each labelled by file name', async ($, on) => {
+  engine(on)
+  const mounted = group('image/png')
+  const ui = await $.ui.mount({
+    ...mounted,
+    props: { ...mounted.props, calls: [call('a', '/tmp/one.png'), call('b', '/tmp/two.png'), call('c', '/tmp/three.png')] },
+  })
+
+  expect(await ui.findAll({ type: 'Image' })).toHaveLength(3)
+  const boxes = await ui.findAll({ type: 'Box' })
+  expect(boxes.some(box => box.props.flexWrap === 'wrap' && box.props.flexDirection === 'row')).toBe(true)
+  const links = await ui.findAll({ type: 'Link' })
+  expect(links.map(link => link.props.label)).toEqual(['one.png', 'two.png', 'three.png'])
+  await ui.unmount()
+})
+
+test('keeps the full path under a lone read', async ($, on) => {
+  engine(on)
+  const ui = await $.ui.mount(group('image/png'))
+
+  expect((await ui.find({ type: 'Link' }))?.props.label).toBe('/tmp/test.png')
+  await ui.unmount()
+})
