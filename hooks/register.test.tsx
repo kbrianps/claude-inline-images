@@ -405,3 +405,11 @@ test('converts a large photo again at 800 px when 1600 px is over 2 MiB, laid ou
   expect(image?.props.columns).toBe(80)
   await ui.unmount()
 })
+
+test('converts a read as soon as it has its result, before anything draws it', async ($, on) => {
+  const runs = host(on)
+  on('tool.call', () => ({ result: read('image/jpeg').props.output }) as never)
+  await $.tool.call({ tool: 'Read', file_path: '/tmp/photo-8.jpg' } as never)
+
+  expect(runs.some(argv => argv[0] === 'sips' && argv.includes('/tmp/photo-8.jpg'))).toBe(true)
+})

@@ -216,7 +216,9 @@ const convertToPng = async ($: EngineInterface, path: string): Promise<TPng | nu
 }
 
 // One conversion per file version, shared by every render that asks while it runs.
-const pngOf = async ($: EngineInterface, path: string, key: string) => {
+// A conversion started by a drawing whose dispatch was abandoned (a newer drawing replaced
+// it) is cut off with it: forgotten, not kept as a failure, so the next drawing starts over.
+const pngOf = async ($: EngineInterface, path: string, key: string, signal?: AbortSignal) => {
   const known = converted.get(key)
   if (known && (known.retryAt === undefined || (await $.clock.now()) < known.retryAt)) return known.pending
 
@@ -227,8 +229,13 @@ const pngOf = async ($: EngineInterface, path: string, key: string) => {
         return null
       })
       .then(async picture => {
-        if (!picture) conversion.retryAt = (await $.clock.now()) + CONVERT_RETRY_MS
-        return picture
+        if (picture) return picture
+        if (signal?.aborted) {
+          if (converted.get(key) === conversion) converted.delete(key)
+        } else {
+          conversion.retryAt = (await $.clock.now()) + CONVERT_RETRY_MS
+        }
+        return null
       }),
   }
   converted.delete(key)
@@ -256,7 +263,7 @@ const readImage = (output: unknown, path?: string): TReadImage | null => {
 }
 
 // A PNG read as is; a JPEG, GIF or WebP read, or an SVG read as text, converted from its file.
-const readPicture = async ($: EngineInterface, output: unknown, path?: string): Promise<TReadImage | null> => {
+const readPicture = async ($: EngineInterface, output: unknown, path?: string, signal?: AbortSignal): Promise<TReadImage | null> => {
   const png = readImage(output, path)
   if (png || !path?.startsWith('/') || !CONVERTIBLE.test(path)) return png
 
@@ -272,7 +279,7 @@ const readPicture = async ($: EngineInterface, output: unknown, path?: string): 
     return null
   }
 
-  const picture = await pngOf($, path, key)
+  const picture = await pngOf($, path, key, signal)
   return picture ? { ...picture, path } : null
 }
 
@@ -329,7 +336,7 @@ export const register: Register = on => {
       e.props.calls.map(async call => {
         if (call.tool !== 'Read' || call.isRunning || call.isErrored || call.isInterrupted) return null
         const path = (call.input as { file_path?: string } | undefined)?.file_path
-        const image = await readPicture($, call.output, path)
+        const image = await readPicture($, call.output, path, next.signal)
         return image ? { id: call.tool_use_id, image } : null
       }),
     )
@@ -364,7 +371,7 @@ export const register: Register = on => {
     if (groupedReads.has(e.props.tool_use_id)) return next(e)
 
     const path = (e.props.input as { file_path?: string } | undefined)?.file_path
-    const image = await readPicture($, e.props.output, path)
+    const image = await readPicture($, e.props.output, path, next.signal)
     if (!image) return next(e)
 
     const row = await next(e)
@@ -387,7 +394,7 @@ export const register: Register = on => {
     )
   })
 
-  on('tool.call', { tool: 'Read' }, ($, e, next) => {
+  on('tool.call', { tool: 'Read' }, async ($, e, next) => {
     ownRead(e.tool_use_id)
     readPaths.set(e.tool_use_id, e.file_path)
     if (readPaths.size > READ_PATHS_LIMIT) {
@@ -395,7 +402,11 @@ export const register: Register = on => {
       if (oldest !== undefined) readPaths.delete(oldest)
     }
 
-    return next(e)
+    // Convert as soon as the read has its result, in this call's dispatch, which no redraw
+    // abandons: the picture is cached before its group is first drawn.
+    const answer = await next(e)
+    if (answer.result !== undefined) await readPicture($, answer.result, e.file_path)
+    return answer
   }).catch(($, e, next) => next(e))
 
   on('ui.render', { component: 'ToolResult' }, async ($, e, next) => {
@@ -403,7 +414,7 @@ export const register: Register = on => {
       return next(e)
     }
 
-    const image = await readPicture($, e.props.output, readPaths.get(e.props.tool_use_id))
+    const image = await readPicture($, e.props.output, readPaths.get(e.props.tool_use_id), next.signal)
     if (!image) return next(e)
 
     const box = boxFor(image.size, e.viewport)
