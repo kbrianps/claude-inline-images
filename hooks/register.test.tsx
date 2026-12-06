@@ -230,7 +230,14 @@ const host = (on: On, { sysname = 'Darwin', fail = false, svg = SVG_TEXT, oversi
     return { value: undefined }
   })
   on('fs.stat', () => ({ value: { kind: 'file', size: svg.length, mtimeMs: 1, isLink: false } as const }))
+  on('tool.call', () => ({ result: read('image/jpeg').props.output }) as never)
   return Object.assign(runs, { writes, state, clock })
+}
+
+// A read made in this session: its tool.call ran here (history raises none).
+const made = async ($: { tool: { call: (input: never) => Promise<unknown> } }, ...calls: ReturnType<typeof call>[]) => {
+  for (const read of calls) await $.tool.call({ tool: 'Read', file_path: read.input.file_path, tool_use_id: read.tool_use_id } as never)
+  return groupOf(...calls)
 }
 
 const groupOf = (...calls: ReturnType<typeof call>[]) => {
@@ -246,7 +253,7 @@ const svgRead = (id: string, file_path: string) =>
 test('converts a JPEG read with sips, shrunk to 1600 px, and draws it', async ($, on) => {
   engine(on)
   const runs = host(on)
-  const ui = await $.ui.mount(groupOf(jpegRead('j1', '/tmp/photo-1.jpg')))
+  const ui = await $.ui.mount(await made($, jpegRead('j1', '/tmp/photo-1.jpg')))
 
   expect(await ui.find({ type: 'Image' })).toBeTruthy()
   const convert = runs.find(argv => argv[0] === 'sips' && argv[1] === '-s')
@@ -258,7 +265,7 @@ test('converts a JPEG read with sips, shrunk to 1600 px, and draws it', async ($
 test('renders a wide SVG read with Quick Look, fitted to its square and cropped', async ($, on) => {
   engine(on)
   const runs = host(on, { svg: '<svg xmlns="http://www.w3.org/2000/svg" width="240" height="120"><rect/></svg>' })
-  const ui = await $.ui.mount(groupOf(svgRead('s1', '/tmp/logo-1.svg')))
+  const ui = await $.ui.mount(await made($, svgRead('s1', '/tmp/logo-1.svg')))
 
   expect(await ui.find({ type: 'Image' })).toBeTruthy()
   expect(runs.writes[0]).toContain('<svg width="300" height="150" viewBox="0 0 240 120" xmlns=')
@@ -273,7 +280,7 @@ test('renders a wide SVG read with Quick Look, fitted to its square and cropped'
 test('fits a tall viewBox-only SVG along its height', async ($, on) => {
   engine(on)
   const runs = host(on, { svg: '<svg viewBox="0 0 100 400" xmlns="http://www.w3.org/2000/svg"><rect/></svg>' })
-  const ui = await $.ui.mount(groupOf(svgRead('s3', '/tmp/tall-3.svg')))
+  const ui = await $.ui.mount(await made($, svgRead('s3', '/tmp/tall-3.svg')))
 
   expect(await ui.find({ type: 'Image' })).toBeTruthy()
   expect(runs.writes[0]).toContain('<svg width="75" height="300" viewBox="0 0 100 400" xmlns=')
@@ -285,7 +292,7 @@ test('fits a tall viewBox-only SVG along its height', async ($, on) => {
 test('mixes converted and PNG reads in one grid', async ($, on) => {
   engine(on)
   host(on)
-  const ui = await $.ui.mount(groupOf(call('p2', '/tmp/a-2.png'), jpegRead('j2', '/tmp/b-2.jpg'), svgRead('s2', '/tmp/c-2.svg')))
+  const ui = await $.ui.mount(await made($, call('p2', '/tmp/a-2.png'), jpegRead('j2', '/tmp/b-2.jpg'), svgRead('s2', '/tmp/c-2.svg')))
 
   expect(await ui.findAll({ type: 'Image' })).toHaveLength(3)
   await ui.unmount()
@@ -323,7 +330,7 @@ test('draws a JPEG Claude sends, converted', async ($, on) => {
 test('tries a failed conversion again after a pause, not on every redraw', async ($, on) => {
   engine(on)
   const runs = host(on, { fail: true })
-  const mounted = groupOf(jpegRead('j6', '/tmp/photo-6.jpg'))
+  const mounted = await made($, jpegRead('j6', '/tmp/photo-6.jpg'))
   const converts = () => runs.filter(argv => argv[0] === 'sips' && argv[1] === '-g').length
 
   let ui = await $.ui.mount(mounted)
@@ -395,7 +402,7 @@ test('an expanded group owns a read that is still running, so its row never draw
 test('converts a large photo again at 800 px when 1600 px is over 2 MiB, laid out at its own size', async ($, on) => {
   engine(on)
   const runs = host(on, { oversized: 1 })
-  const ui = await $.ui.mount(groupOf(jpegRead('j7', '/tmp/photo-7.jpg')))
+  const ui = await $.ui.mount(await made($, jpegRead('j7', '/tmp/photo-7.jpg')))
 
   const image = await ui.find({ type: 'Image' })
   expect(image).toBeTruthy()
@@ -408,8 +415,17 @@ test('converts a large photo again at 800 px when 1600 px is over 2 MiB, laid ou
 
 test('converts a read as soon as it has its result, before anything draws it', async ($, on) => {
   const runs = host(on)
-  on('tool.call', () => ({ result: read('image/jpeg').props.output }) as never)
   await $.tool.call({ tool: 'Read', file_path: '/tmp/photo-8.jpg' } as never)
 
   expect(runs.some(argv => argv[0] === 'sips' && argv.includes('/tmp/photo-8.jpg'))).toBe(true)
+})
+
+test('leaves a JPEG from a resumed history to the engine, converting nothing', async ($, on) => {
+  engine(on)
+  const runs = host(on)
+  const ui = await $.ui.mount(groupOf(jpegRead('h1', '/tmp/history-1.jpg')))
+
+  expect(await ui.find({ type: 'Image' })).toBeFalsy()
+  expect(runs).toHaveLength(0)
+  await ui.unmount()
 })

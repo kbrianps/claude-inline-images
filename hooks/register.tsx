@@ -262,10 +262,18 @@ const readImage = (output: unknown, path?: string): TReadImage | null => {
   return size ? { base64, size, path } : null
 }
 
-// A PNG read as is; a JPEG, GIF or WebP read, or an SVG read as text, converted from its file.
-const readPicture = async ($: EngineInterface, output: unknown, path?: string, signal?: AbortSignal): Promise<TReadImage | null> => {
+// A PNG read as is; a JPEG, GIF or WebP read, or an SVG read as text, converted from its file,
+// but only for a read made in this session (`isLive`): history a resumed session draws again
+// keeps Claude Code's line for those, so resuming never runs a conversion.
+const readPicture = async (
+  $: EngineInterface,
+  output: unknown,
+  path: string | undefined,
+  isLive: boolean,
+  signal?: AbortSignal,
+): Promise<TReadImage | null> => {
   const png = readImage(output, path)
-  if (png || !path?.startsWith('/') || !CONVERTIBLE.test(path)) return png
+  if (png || !isLive || !path?.startsWith('/') || !CONVERTIBLE.test(path)) return png
 
   const read = output as TReadOutput | undefined
   let key: string
@@ -336,7 +344,8 @@ export const register: Register = on => {
       e.props.calls.map(async call => {
         if (call.tool !== 'Read' || call.isRunning || call.isErrored || call.isInterrupted) return null
         const path = (call.input as { file_path?: string } | undefined)?.file_path
-        const image = await readPicture($, call.output, path, next.signal)
+        const isLive = call.tool_use_id !== undefined && readPaths.has(call.tool_use_id)
+        const image = await readPicture($, call.output, path, isLive, next.signal)
         return image ? { id: call.tool_use_id, image } : null
       }),
     )
@@ -371,7 +380,7 @@ export const register: Register = on => {
     if (groupedReads.has(e.props.tool_use_id)) return next(e)
 
     const path = (e.props.input as { file_path?: string } | undefined)?.file_path
-    const image = await readPicture($, e.props.output, path, next.signal)
+    const image = await readPicture($, e.props.output, path, readPaths.has(e.props.tool_use_id), next.signal)
     if (!image) return next(e)
 
     const row = await next(e)
@@ -405,7 +414,7 @@ export const register: Register = on => {
     // Convert as soon as the read has its result, in this call's dispatch, which no redraw
     // abandons: the picture is cached before its group is first drawn.
     const answer = await next(e)
-    if (answer.result !== undefined) await readPicture($, answer.result, e.file_path)
+    if (answer.result !== undefined) await readPicture($, answer.result, e.file_path, true)
     return answer
   }).catch(($, e, next) => next(e))
 
@@ -414,11 +423,11 @@ export const register: Register = on => {
       return next(e)
     }
 
-    const image = await readPicture($, e.props.output, readPaths.get(e.props.tool_use_id), next.signal)
+    const path = readPaths.get(e.props.tool_use_id)
+    const image = await readPicture($, e.props.output, path, path !== undefined, next.signal)
     if (!image) return next(e)
 
     const box = boxFor(image.size, e.viewport)
-    const path = image.path
     const name = path?.split('/').pop() ?? 'image.png'
     const { Box, Text, Image, Link } = $.ui.resolve(e)
 

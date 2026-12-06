@@ -64,6 +64,7 @@ set -g focus-events on
 ## What it does not do
 
 - Formats other than PNG need macOS (see Formats). GIFs are not animated.
+- Only reads made in the current session are converted. In history a resumed session draws again (`--continue`, `/restart`), JPEG, GIF, WebP and SVG reads keep Claude Code's line, so resuming never runs a conversion; PNGs still draw.
 - In fullscreen mode, the ctrl+o transcript shows no pictures for reads: it draws read rows without their group, and a row can't tell it is there.
 - Reads only share a row when Claude Code groups them, that is, when nothing else comes between them.
 - PNGs over 2 MiB are drawn from the file path, which needs the terminal to read the file itself: it works in local Ghostty and kitty, not over SSH or inside tmux.
