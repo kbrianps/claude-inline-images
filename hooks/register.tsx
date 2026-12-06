@@ -6,12 +6,15 @@ type TAttachment = TOutput['attachments'][number]
 type TSize = { width: number; height: number }
 type TPicture = { size: TSize | null; png: string | null }
 
-const MAX_COLUMNS = 80
-const MAX_ROWS = 30
-const READ_MAX_COLUMNS = 40
-const READ_MAX_ROWS = 15
 const READ_PATHS_LIMIT = 200
 const MARGIN = 4
+// Rows kept free for the prompt and the rows around a picture, so a tall one stays on screen.
+const RESERVED_ROWS = 10
+const MIN_BOX = 10
+// A picture is drawn at its own size, about 10 x 20 pixels to a cell (one pixel to a point on
+// macOS), and shrunk only to fit the terminal: never enlarged past its original resolution.
+const PIXELS_PER_COLUMN = 10
+const FALLBACK_VIEWPORT = { columns: 84, rows: 40 }
 const GRID_GAP = 2
 const CELL_RATIO = 2
 const MAX_READ_BYTES = 4 * 1024 * 1024
@@ -75,8 +78,13 @@ const remember = (key: string, picture: TPicture) => {
 
 const fileUrl = (path: string) => `file://${path.split('/').map(encodeURIComponent).join('/')}`
 
-const boxFor = ({ width, height }: TSize, maxColumns: number, maxRows = MAX_ROWS) => {
-  let columns = Math.min(maxColumns, Math.max(1, Math.round(width / 10)))
+type TViewport = { columns: number; rows: number }
+
+const boxFor = ({ width, height }: TSize, viewport?: TViewport) => {
+  const { columns: viewportColumns, rows: viewportRows } = viewport ?? FALLBACK_VIEWPORT
+  const maxColumns = Math.max(MIN_BOX, viewportColumns - MARGIN)
+  const maxRows = Math.max(MIN_BOX, viewportRows - RESERVED_ROWS)
+  let columns = Math.min(maxColumns, Math.max(1, Math.round(width / PIXELS_PER_COLUMN)))
   let rows = Math.max(1, Math.round((columns * height) / width / CELL_RATIO))
 
   if (rows > maxRows) {
@@ -94,7 +102,10 @@ type TReadImage = TPng & { path?: string }
 // formats, Quick Look for SVG. Both ship with macOS; elsewhere the engine's line stays.
 const CONVERTIBLE = /\.(jpe?g|gif|webp|heic|heif|tiff?|bmp|svg)$/i
 const SVG = /\.svg$/i
+// Converted pictures: rendered at least this sharp, and up to the larger edge while the PNG
+// stays under the 2 MiB an Image takes, else at the smaller one.
 const CONVERT_EDGE = 800
+const CONVERT_LARGE_EDGE = 1600
 const CONVERT_TIMEOUT_MS = 15_000
 const CONVERT_RETRY_MS = 5_000
 
@@ -116,7 +127,7 @@ const QUICK_LOOK_SQUARE = 300
 
 // The SVG with its root sized to fill the square along its longer side, and its aspect
 // (width over height, from absolute width/height, else the viewBox); null when it has neither.
-const fitSvg = (text: string): { svg: string; aspect: number } | null => {
+const fitSvg = (text: string): { svg: string; aspect: number; size: TSize } | null => {
   const match = /<svg\b[^>]*>/i.exec(text)
   if (!match) return null
 
@@ -139,7 +150,8 @@ const fitSvg = (text: string): { svg: string; aspect: number } | null => {
     .replace(/\s(width|height|viewBox)\s*=\s*("[^"]*"|'[^']*')/gi, '')
     .replace(/^<svg\b/i, `<svg width="${fitWidth}" height="${fitHeight}" viewBox="${viewBox}"`)
 
-  return { svg: text.slice(0, match.index) + sized + text.slice(match.index + tag.length), aspect }
+  const size = hasSize ? { width, height } : { width: boxWidth, height: boxHeight }
+  return { svg: text.slice(0, match.index) + sized + text.slice(match.index + tag.length), aspect, size }
 }
 
 const convertToPng = async ($: EngineInterface, path: string): Promise<TPng | null> => {
@@ -151,30 +163,53 @@ const convertToPng = async ($: EngineInterface, path: string): Promise<TPng | nu
   await run($, ['mkdir', '-p', dir])
 
   try {
+    // Draws the picture at `edge` pixels on its longer side into `out`; answers its
+    // original size, which the layout sizes it by.
+    let render: (edge: number) => Promise<void>
+    let size: TSize
+    let longest: number
+
     if (SVG.test(path)) {
       const fitted = fitSvg(await $.fs.read(path))
       if (!fitted) return null
 
       const source = `${dir}/picture.svg`
       await $.fs.write(source, fitted.svg)
-      await run($, ['qlmanage', '-t', '-s', String(CONVERT_EDGE), '-o', dir, source])
-
-      // Cut the picture out of the white square, from the top left. sips centres a crop
-      // whose offsets are both 0, hence the 1 (one row of pixels).
       const { aspect } = fitted
-      const rows = aspect >= 1 ? Math.round(CONVERT_EDGE / aspect) : CONVERT_EDGE
-      const columns = aspect >= 1 ? CONVERT_EDGE : Math.round(CONVERT_EDGE * aspect)
-      await run($, ['sips', '-c', String(Math.max(1, rows)), String(Math.max(1, columns)), '--cropOffset', '1', '0', `${source}.png`, '--out', out])
+      size = fitted.size
+      // A vector draws sharp at any size: twice its own, for high-density screens.
+      longest = 2 * Math.max(size.width, size.height)
+      render = async edge => {
+        await run($, ['qlmanage', '-t', '-s', String(edge), '-o', dir, source])
+        // Cut the picture out of the white square, from the top left. sips centres a crop
+        // whose offsets are both 0, hence the 1 (one row of pixels).
+        const rows = aspect >= 1 ? Math.round(edge / aspect) : edge
+        const columns = aspect >= 1 ? edge : Math.round(edge * aspect)
+        await run($, ['sips', '-c', String(Math.max(1, rows)), String(Math.max(1, columns)), '--cropOffset', '1', '0', `${source}.png`, '--out', out])
+      }
     } else {
       const probe = await run($, ['sips', '-g', 'pixelWidth', '-g', 'pixelHeight', path])
-      const edge = Math.max(...[/pixelWidth: (\d+)/, /pixelHeight: (\d+)/].map(pattern => Number(pattern.exec(probe)?.[1] ?? 0)))
-      const shrink = edge > CONVERT_EDGE ? ['-Z', String(CONVERT_EDGE)] : []
-      await run($, ['sips', '-s', 'format', 'png', ...shrink, path, '--out', out])
+      const [width = 0, height = 0] = [/pixelWidth: (\d+)/, /pixelHeight: (\d+)/].map(pattern => Number(pattern.exec(probe)?.[1] ?? 0))
+      if (width <= 0 || height <= 0) return null
+
+      size = { width, height }
+      longest = Math.max(width, height)
+      render = async edge => {
+        const shrink = edge < longest ? ['-Z', String(edge)] : []
+        await run($, ['sips', '-s', 'format', 'png', ...shrink, path, '--out', out])
+      }
     }
 
-    const { base64 } = await $.fs.read(out, { as: 'bytes' })
-    const size = pngSize(base64)
-    return size && (base64.length * 3) / 4 <= MAX_INLINE_BYTES ? { base64, size } : null
+    // Never past the original's own pixels (a vector's: twice its size), at least
+    // CONVERT_EDGE for a vector, at most CONVERT_LARGE_EDGE.
+    const minimum = SVG.test(path) ? CONVERT_EDGE : 1
+    const large = Math.round(Math.min(CONVERT_LARGE_EDGE, Math.max(minimum, longest)))
+    for (const edge of new Set([large, Math.min(large, CONVERT_EDGE)])) {
+      await render(edge)
+      const { base64 } = await $.fs.read(out, { as: 'bytes' })
+      if (pngSize(base64) && (base64.length * 3) / 4 <= MAX_INLINE_BYTES) return { base64, size }
+    }
+    return null
   } finally {
     await $.process.run(['rm', '-rf', dir])
   }
@@ -243,14 +278,13 @@ const readPicture = async ($: EngineInterface, output: unknown, path?: string): 
 
 // Several reads sit side by side and wrap to the next row when the terminal runs out of
 // columns; each tile is labelled with its file name only. A lone read keeps its full path.
-const pictureGrid = ({ Box, Text, Image, Link }: ElementTable<'terminal'>, images: TReadImage[], viewportColumns?: number) => {
-  const maxColumns = Math.max(10, Math.min(READ_MAX_COLUMNS, (viewportColumns ?? READ_MAX_COLUMNS + MARGIN) - MARGIN))
+const pictureGrid = ({ Box, Text, Image, Link }: ElementTable<'terminal'>, images: TReadImage[], viewport?: TViewport) => {
   const isGrid = images.length > 1
 
   return (
     <Box flexDirection="row" flexWrap="wrap" alignItems="flex-start" columnGap={GRID_GAP} rowGap={1} marginLeft={2}>
       {images.map((image, index) => {
-        const box = boxFor(image.size, maxColumns, READ_MAX_ROWS)
+        const box = boxFor(image.size, viewport)
         const name = image.path?.split('/').pop() ?? 'image.png'
 
         return (
@@ -317,7 +351,7 @@ export const register: Register = on => {
     return (
       <Box flexDirection="column" gap={1}>
         {line}
-        {pictureGrid(elements, images, e.viewport?.columns)}
+        {pictureGrid(elements, images, e.viewport)}
       </Box>
     )
   })
@@ -342,7 +376,7 @@ export const register: Register = on => {
       return (
         <Box flexDirection="column" gap={1}>
           {row}
-          {pictureGrid(elements, shared.images, e.viewport?.columns)}
+          {pictureGrid(elements, shared.images, e.viewport)}
         </Box>
       )
     }
@@ -352,9 +386,7 @@ export const register: Register = on => {
     if (!image) return next(e)
 
     const row = await next(e)
-    const viewportColumns = e.viewport?.columns ?? READ_MAX_COLUMNS + MARGIN
-    const maxColumns = Math.max(10, Math.min(READ_MAX_COLUMNS, viewportColumns - MARGIN))
-    const box = boxFor(image.size, maxColumns, READ_MAX_ROWS)
+    const box = boxFor(image.size, e.viewport)
     const name = path?.split('/').pop() ?? 'image.png'
     const { Box, Text, Image, Link } = $.ui.resolve(e)
 
@@ -391,9 +423,7 @@ export const register: Register = on => {
     const image = await readPicture($, e.props.output, readPaths.get(e.props.tool_use_id))
     if (!image) return next(e)
 
-    const viewportColumns = e.viewport?.columns ?? READ_MAX_COLUMNS + MARGIN
-    const maxColumns = Math.max(10, Math.min(READ_MAX_COLUMNS, viewportColumns - MARGIN))
-    const box = boxFor(image.size, maxColumns, READ_MAX_ROWS)
+    const box = boxFor(image.size, e.viewport)
     const path = image.path
     const name = path?.split('/').pop() ?? 'image.png'
     const { Box, Text, Image, Link } = $.ui.resolve(e)
@@ -456,8 +486,6 @@ export const register: Register = on => {
     const images = candidates.filter(image => isPng(image) || pictures.get(cacheKey(image))?.png)
     if (images.length === 0) return next(e)
 
-    const viewportColumns = e.viewport?.columns ?? MAX_COLUMNS + MARGIN
-    const maxColumns = Math.max(10, Math.min(MAX_COLUMNS, viewportColumns - MARGIN))
     const others = attachments.filter(file => !images.includes(file))
     const { Box, Text, Image, Link } = $.ui.resolve(e)
 
@@ -466,7 +494,7 @@ export const register: Register = on => {
         {output.caption ? <Text dimColor>{output.caption}</Text> : null}
         {images.map(image => {
           const picture = pictures.get(cacheKey(image))
-          const box = boxFor(picture?.size ?? FALLBACK_SIZE, maxColumns)
+          const box = boxFor(picture?.size ?? FALLBACK_SIZE, e.viewport)
           const name = image.path.split('/').pop() ?? image.path
 
           return (

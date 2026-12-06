@@ -207,10 +207,10 @@ test('keeps the full path under a lone read', async ($, on) => {
 const SVG_TEXT = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 150"><rect width="300" height="150"/></svg>'
 
 // The host the converter talks to: macOS by default, every command succeeding unless `fail`.
-const host = (on: On, { sysname = 'Darwin', fail = false, svg = SVG_TEXT } = {}) => {
+const host = (on: On, { sysname = 'Darwin', fail = false, svg = SVG_TEXT, oversized = 0 } = {}) => {
   const runs: string[][] = []
   const writes: string[] = []
-  const state = { fail }
+  const state = { fail, oversized }
   const clock = mock.clock(on)
   on('ui.log', () => ({ value: undefined }))
   on('session.machine', () => ({ value: { sysname, release: '25.6.0', machine: 'arm64', packageManagers: [], runtimes: [] } }))
@@ -221,7 +221,12 @@ const host = (on: On, { sysname = 'Darwin', fail = false, svg = SVG_TEXT } = {})
     const stdout = e.argv[1] === '-g' ? '  pixelWidth: 4000\n  pixelHeight: 3000\n' : ''
     return { value: { exitCode: failed ? 1 : 0, stdout, stderr: failed ? 'no' : '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
-  on('fs.read', ($, e) => ({ value: e.as === 'bytes' ? { base64: TINY_PNG } : svg }))
+  // The first `oversized` PNGs read back are over the 2 MiB an Image takes.
+  on('fs.read', ($, e) => {
+    if (e.as !== 'bytes') return { value: svg }
+    const base64 = state.oversized-- > 0 ? TINY_PNG + 'A'.repeat(3_000_000) : TINY_PNG
+    return { value: { base64 } }
+  })
   on('fs.write', ($, e) => {
     writes.push(e.text)
     return { value: undefined }
@@ -240,14 +245,14 @@ const jpegRead = (id: string, file_path: string) => call(id, file_path, read('im
 const svgRead = (id: string, file_path: string) =>
   call(id, file_path, { type: 'text', file: { filePath: file_path, content: SVG_TEXT, numLines: 1, startLine: 1, totalLines: 1 } })
 
-test('converts a JPEG read with sips, shrunk to 800 px, and draws it', async ($, on) => {
+test('converts a JPEG read with sips, shrunk to 1600 px, and draws it', async ($, on) => {
   engine(on)
   const runs = host(on)
   const ui = await $.ui.mount(groupOf(jpegRead('j1', '/tmp/photo-1.jpg')))
 
   expect(await ui.find({ type: 'Image' })).toBeTruthy()
   const convert = runs.find(argv => argv[0] === 'sips' && argv[1] === '-s')
-  expect(convert?.slice(0, 7)).toEqual(['sips', '-s', 'format', 'png', '-Z', '800', '/tmp/photo-1.jpg'])
+  expect(convert?.slice(0, 7)).toEqual(['sips', '-s', 'format', 'png', '-Z', '1600', '/tmp/photo-1.jpg'])
   expect(runs.at(-1)?.slice(0, 2)).toEqual(['rm', '-rf'])
   await ui.unmount()
 })
@@ -259,6 +264,8 @@ test('renders a wide SVG read with Quick Look, fitted to its square and cropped'
 
   expect(await ui.find({ type: 'Image' })).toBeTruthy()
   expect(runs.writes[0]).toContain('<svg width="300" height="150" viewBox="0 0 240 120" xmlns=')
+  // Laid out at its own 240 x 120, not the 800 px it was rendered at.
+  expect((await ui.find({ type: 'Image' }))?.props.columns).toBe(24)
   expect(runs.some(argv => argv[0] === 'qlmanage' && argv.at(-1)?.endsWith('/picture.svg'))).toBe(true)
   const crop = runs.find(argv => argv[0] === 'sips' && argv[1] === '-c')
   expect(crop?.slice(0, 7)).toEqual(['sips', '-c', '400', '800', '--cropOffset', '1', '0'])
@@ -376,4 +383,18 @@ test('keeps a lone read of an expanded group under its own row', async ($, on) =
   expect(await lone.findAll({ type: 'Image' })).toHaveLength(1)
   expect((await lone.find({ type: 'Link' }))?.props.label).toBe('/tmp/w-one.png')
   await lone.unmount()
+})
+
+test('converts a large photo again at 800 px when 1600 px is over 2 MiB, laid out at its own size', async ($, on) => {
+  engine(on)
+  const runs = host(on, { oversized: 1 })
+  const ui = await $.ui.mount(groupOf(jpegRead('j7', '/tmp/photo-7.jpg')))
+
+  const image = await ui.find({ type: 'Image' })
+  expect(image).toBeTruthy()
+  const shrinks = runs.filter(argv => argv[0] === 'sips' && argv[1] === '-s').map(argv => argv[5])
+  expect(shrinks).toEqual(['1600', '800'])
+  // 4000 px wide: as wide as the terminal allows (84 columns less the margin), never wider.
+  expect(image?.props.columns).toBe(80)
+  await ui.unmount()
 })
