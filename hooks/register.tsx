@@ -1,4 +1,4 @@
-import type { BuiltinToolResults, EngineInterface, Register } from 'claude-code'
+import type { BuiltinToolResults, ElementTable, EngineInterface, Register } from 'claude-code'
 
 type TOutput = BuiltinToolResults['SendUserFile']
 type TReadOutput = BuiltinToolResults['Read']
@@ -241,60 +241,110 @@ const readPicture = async ($: EngineInterface, output: unknown, path?: string): 
   return picture ? { ...picture, path } : null
 }
 
+// Several reads sit side by side and wrap to the next row when the terminal runs out of
+// columns; each tile is labelled with its file name only. A lone read keeps its full path.
+const pictureGrid = ({ Box, Text, Image, Link }: ElementTable<'terminal'>, images: TReadImage[], viewportColumns?: number) => {
+  const maxColumns = Math.max(10, Math.min(READ_MAX_COLUMNS, (viewportColumns ?? READ_MAX_COLUMNS + MARGIN) - MARGIN))
+  const isGrid = images.length > 1
+
+  return (
+    <Box flexDirection="row" flexWrap="wrap" alignItems="flex-start" columnGap={GRID_GAP} rowGap={1} marginLeft={2}>
+      {images.map((image, index) => {
+        const box = boxFor(image.size, maxColumns, READ_MAX_ROWS)
+        const name = image.path?.split('/').pop() ?? 'image.png'
+
+        return (
+          <Box key={`${index}:${image.path ?? ''}`} flexDirection="column" gap={1} width={isGrid ? box.columns : undefined}>
+            <Image source={{ png: image.base64 }} columns={box.columns} rows={box.rows} alt={`[image] ${name}`} />
+            {image.path ? (
+              <Text dimColor wrap={isGrid ? 'truncate-middle' : undefined}>
+                <Link href={fileUrl(image.path)} label={isGrid ? name : image.path} />
+              </Text>
+            ) : null}
+          </Box>
+        )
+      })}
+    </Box>
+  )
+}
+
+// An expanded group draws each of its calls as a ToolUse row, and a row cannot tell which
+// group it is in. So the group notes, for every read it can draw, all of its pictures and
+// its last such read: that row draws them side by side, the earlier ones draw none.
+type TSharedGrid = { images: TReadImage[]; lastId: string }
+const sharedGrids = new Map<string, TSharedGrid>()
+
+const shareGrid = (ids: string[], grid: TSharedGrid) => {
+  for (const id of ids) {
+    sharedGrids.delete(id)
+    sharedGrids.set(id, grid)
+  }
+  while (sharedGrids.size > READ_PATHS_LIMIT) {
+    const oldest = sharedGrids.keys().next().value
+    if (oldest === undefined) break
+    sharedGrids.delete(oldest)
+  }
+}
+
 export const register: Register = on => {
   on('ui.render', { component: 'ToolGroup' }, async ($, e, next) => {
-    if (e.surface !== 'terminal' || e.props.isExpanded) return next(e)
+    if (e.surface !== 'terminal') return next(e)
 
     const reads = await Promise.all(
-      e.props.calls.map(call => {
+      e.props.calls.map(async call => {
         if (call.tool !== 'Read' || call.isRunning || call.isErrored || call.isInterrupted) return null
         const path = (call.input as { file_path?: string } | undefined)?.file_path
-        return readPicture($, call.output, path)
+        const image = await readPicture($, call.output, path)
+        return image ? { id: call.tool_use_id, image } : null
       }),
     )
-    const images = reads.filter(image => image !== null)
-    if (images.length === 0) return next(e)
+    const drawn = reads.filter(read => read !== null)
+    if (drawn.length === 0) return next(e)
+
+    const images = drawn.map(read => read.image)
+    if (e.props.isExpanded) {
+      // Noted before the rows draw: next(e) unfolds the group into them.
+      const ids = drawn.flatMap(read => (read.id ? [read.id] : []))
+      const lastId = ids.at(-1)
+      if (images.length > 1 && ids.length === drawn.length && lastId !== undefined) shareGrid(ids, { images, lastId })
+      return next(e)
+    }
 
     const line = await next(e)
-    const viewportColumns = e.viewport?.columns ?? READ_MAX_COLUMNS + MARGIN
-    const maxColumns = Math.max(10, Math.min(READ_MAX_COLUMNS, viewportColumns - MARGIN))
-    const { Box, Text, Image, Link } = $.ui.resolve(e)
-
-    // Several reads in one group sit side by side and wrap to the next row when the
-    // terminal runs out of columns; each tile is labelled with its file name only.
-    const isGrid = images.length > 1
+    const elements = $.ui.resolve(e)
+    const { Box } = elements
 
     return (
       <Box flexDirection="column" gap={1}>
         {line}
-        <Box flexDirection="row" flexWrap="wrap" alignItems="flex-start" columnGap={GRID_GAP} rowGap={1} marginLeft={2}>
-          {images.map((image, index) => {
-            const box = boxFor(image.size, maxColumns, READ_MAX_ROWS)
-            const name = image.path?.split('/').pop() ?? 'image.png'
-
-            return (
-              <Box key={`${index}:${image.path ?? ''}`} flexDirection="column" gap={1} width={isGrid ? box.columns : undefined}>
-                <Image source={{ png: image.base64 }} columns={box.columns} rows={box.rows} alt={`[image] ${name}`} />
-                {image.path ? (
-                  <Text dimColor wrap={isGrid ? 'truncate-middle' : undefined}>
-                    <Link href={fileUrl(image.path)} label={isGrid ? name : image.path} />
-                  </Text>
-                ) : null}
-              </Box>
-            )
-          })}
-        </Box>
+        {pictureGrid(elements, images, e.viewport?.columns)}
       </Box>
     )
   })
 
   // An expanded group (--verbose, or ctrl+o outside fullscreen) draws each call as its own
   // ToolUse row with the result inline, and no ToolResult is raised for it: draw the PNG
-  // under that row. Rows of a collapsed group and standalone results are handled above and below.
+  // under that row, or the group's pictures under its last read. Rows of a collapsed group
+  // and standalone results are handled above and below.
   on('ui.render', { component: 'ToolUse' }, async ($, e, next) => {
     const { tool, isExpanded, isRunning, isErrored, isInterrupted } = e.props
     if (e.surface !== 'terminal' || tool !== 'Read' || !isExpanded || isRunning || isErrored || isInterrupted) {
       return next(e)
+    }
+
+    const shared = sharedGrids.get(e.props.tool_use_id)
+    if (shared) {
+      if (shared.lastId !== e.props.tool_use_id) return next(e)
+
+      const row = await next(e)
+      const elements = $.ui.resolve(e)
+      const { Box } = elements
+      return (
+        <Box flexDirection="column" gap={1}>
+          {row}
+          {pictureGrid(elements, shared.images, e.viewport?.columns)}
+        </Box>
+      )
     }
 
     const path = (e.props.input as { file_path?: string } | undefined)?.file_path

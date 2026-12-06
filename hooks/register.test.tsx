@@ -337,3 +337,43 @@ test('tries a failed conversion again after a pause, not on every redraw', async
   expect(converts()).toBe(2)
   await ui.unmount()
 })
+
+const rowOf = (id: string, file_path: string) => {
+  const mounted = row('image/png', true)
+  return { ...mounted, requestId: id, props: { ...mounted.props, tool_use_id: id, input: { file_path } } }
+}
+
+test('in an expanded group, draws all pictures side by side under the last read only', async ($, on) => {
+  engine(on)
+  const expanded = group('image/png', true)
+  const calls = [call('v1', '/tmp/v-one.png'), call('v2', '/tmp/v-two.png'), call('v3', '/tmp/v-three.png')]
+  const groupUi = await $.ui.mount({ ...expanded, props: { ...expanded.props, calls } })
+  expect(await groupUi.find({ type: 'Image' })).toBeFalsy()
+  await groupUi.unmount()
+
+  for (const [id, path] of [['v1', '/tmp/v-one.png'], ['v2', '/tmp/v-two.png']] as const) {
+    const earlier = await $.ui.mount(rowOf(id, path))
+    expect(await earlier.find({ type: 'Image' })).toBeFalsy()
+    expect((await earlier.find({ type: 'Text', text: /engine/ }))?.text).toBe('engine')
+    await earlier.unmount()
+  }
+
+  const last = await $.ui.mount(rowOf('v3', '/tmp/v-three.png'))
+  expect(await last.findAll({ type: 'Image' })).toHaveLength(3)
+  const links = await last.findAll({ type: 'Link' })
+  expect(links.map(link => link.props.label)).toEqual(['v-one.png', 'v-two.png', 'v-three.png'])
+  expect((await last.find({ type: 'Text', text: /engine/ }))?.text).toBe('engine')
+  await last.unmount()
+})
+
+test('keeps a lone read of an expanded group under its own row', async ($, on) => {
+  engine(on)
+  const expanded = group('image/png', true)
+  const groupUi = await $.ui.mount({ ...expanded, props: { ...expanded.props, calls: [call('w1', '/tmp/w-one.png')] } })
+  await groupUi.unmount()
+
+  const lone = await $.ui.mount(rowOf('w1', '/tmp/w-one.png'))
+  expect(await lone.findAll({ type: 'Image' })).toHaveLength(1)
+  expect((await lone.find({ type: 'Link' }))?.props.label).toBe('/tmp/w-one.png')
+  await lone.unmount()
+})
