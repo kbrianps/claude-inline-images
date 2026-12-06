@@ -96,8 +96,12 @@ const CONVERTIBLE = /\.(jpe?g|gif|webp|heic|heif|tiff?|bmp|svg)$/i
 const SVG = /\.svg$/i
 const CONVERT_EDGE = 800
 const CONVERT_TIMEOUT_MS = 15_000
+const CONVERT_RETRY_MS = 5_000
 
-const converted = new Map<string, Promise<TPng | null>>()
+// A conversion that gave no picture is tried again once `retryAt` has passed: one that
+// fails while a resumed session draws its whole history at once must not stick for good.
+type TConversion = { pending: Promise<TPng | null>; retryAt?: number }
+const converted = new Map<string, TConversion>()
 let sequence = 0
 
 const run = async ($: EngineInterface, argv: string[]) => {
@@ -177,21 +181,29 @@ const convertToPng = async ($: EngineInterface, path: string): Promise<TPng | nu
 }
 
 // One conversion per file version, shared by every render that asks while it runs.
-const pngOf = ($: EngineInterface, path: string, key: string) => {
-  let pending = converted.get(key)
-  if (!pending) {
-    pending = convertToPng($, path).catch(error => {
-      $.ui.log(`inline-images: could not convert ${path}: ${error}`, { to: 'debug' })
-      return null
-    })
-    converted.set(key, pending)
-    if (converted.size > CACHE_LIMIT) {
-      const oldest = converted.keys().next().value
-      if (oldest !== undefined) converted.delete(oldest)
-    }
+const pngOf = async ($: EngineInterface, path: string, key: string) => {
+  const known = converted.get(key)
+  if (known && (known.retryAt === undefined || (await $.clock.now()) < known.retryAt)) return known.pending
+
+  const conversion: TConversion = {
+    pending: convertToPng($, path)
+      .catch(error => {
+        $.ui.log(`inline-images: could not convert ${path}: ${error}`, { to: 'debug' })
+        return null
+      })
+      .then(async picture => {
+        if (!picture) conversion.retryAt = (await $.clock.now()) + CONVERT_RETRY_MS
+        return picture
+      }),
+  }
+  converted.delete(key)
+  converted.set(key, conversion)
+  if (converted.size > CACHE_LIMIT) {
+    const oldest = converted.keys().next().value
+    if (oldest !== undefined) converted.delete(oldest)
   }
 
-  return pending
+  return conversion.pending
 }
 
 const readImage = (output: unknown, path?: string): TReadImage | null => {
@@ -365,8 +377,9 @@ export const register: Register = on => {
       if (pictures.has(key)) continue
 
       if (!isPng(image)) {
+        // Only a picture is kept: a failed conversion is left to pngOf's retry.
         const picture = await pngOf($, image.path, key)
-        remember(key, { size: picture?.size ?? null, png: picture?.base64 ?? null })
+        if (picture) remember(key, { size: picture.size, png: picture.base64 })
         continue
       }
 

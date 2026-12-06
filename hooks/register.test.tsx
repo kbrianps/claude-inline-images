@@ -1,5 +1,5 @@
 import type { On } from 'claude-code'
-import { expect, test } from 'claude-code/testing'
+import { expect, mock, test } from 'claude-code/testing'
 
 const result = (output: unknown, surface: 'terminal' | 'desktop' = 'terminal') =>
   ({
@@ -210,12 +210,14 @@ const SVG_TEXT = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 150">
 const host = (on: On, { sysname = 'Darwin', fail = false, svg = SVG_TEXT } = {}) => {
   const runs: string[][] = []
   const writes: string[] = []
+  const state = { fail }
+  const clock = mock.clock(on)
   on('ui.log', () => ({ value: undefined }))
   on('session.machine', () => ({ value: { sysname, release: '25.6.0', machine: 'arm64', packageManagers: [], runtimes: [] } }))
   on('process.hookEnv', () => ({ value: { CLAUDE_PLUGIN_DATA: '/data' } }))
   on('process.run', ($, e) => {
     runs.push([...e.argv])
-    const failed = fail && e.argv[0] !== 'mkdir' && e.argv[0] !== 'rm'
+    const failed = state.fail && e.argv[0] !== 'mkdir' && e.argv[0] !== 'rm'
     const stdout = e.argv[1] === '-g' ? '  pixelWidth: 4000\n  pixelHeight: 3000\n' : ''
     return { value: { exitCode: failed ? 1 : 0, stdout, stderr: failed ? 'no' : '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
@@ -225,7 +227,7 @@ const host = (on: On, { sysname = 'Darwin', fail = false, svg = SVG_TEXT } = {})
     return { value: undefined }
   })
   on('fs.stat', () => ({ value: { kind: 'file', size: svg.length, mtimeMs: 1, isLink: false } as const }))
-  return Object.assign(runs, { writes })
+  return Object.assign(runs, { writes, state, clock })
 }
 
 const groupOf = (...calls: ReturnType<typeof call>[]) => {
@@ -310,5 +312,28 @@ test('draws a JPEG Claude sends, converted', async ($, on) => {
 
   expect(await ui.find({ type: 'Image' })).toBeTruthy()
   expect(await ui.find({ type: 'Text', text: /engine/ })).toBeFalsy()
+  await ui.unmount()
+})
+
+test('tries a failed conversion again after a pause, not on every redraw', async ($, on) => {
+  engine(on)
+  const runs = host(on, { fail: true })
+  const mounted = groupOf(jpegRead('j6', '/tmp/photo-6.jpg'))
+  const converts = () => runs.filter(argv => argv[0] === 'sips' && argv[1] === '-g').length
+
+  let ui = await $.ui.mount(mounted)
+  expect(await ui.find({ type: 'Image' })).toBeFalsy()
+  await ui.unmount()
+
+  runs.state.fail = false
+  ui = await $.ui.mount(mounted)
+  expect(await ui.find({ type: 'Image' })).toBeFalsy()
+  expect(converts()).toBe(1)
+  await ui.unmount()
+
+  await runs.clock.advance(5_001)
+  ui = await $.ui.mount(mounted)
+  expect(await ui.find({ type: 'Image' })).toBeTruthy()
+  expect(converts()).toBe(2)
   await ui.unmount()
 })
