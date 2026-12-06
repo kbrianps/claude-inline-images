@@ -125,13 +125,11 @@ test('keeps the grouped Read line and draws the PNG under it', async ($, on) => 
   await ui.unmount()
 })
 
-test('leaves an expanded group and a JPEG read to the engine', async ($, on) => {
+test('leaves a group whose read is not a picture to the engine', async ($, on) => {
   engine(on)
-  for (const mounted of [group('image/png', true), group('image/jpeg')]) {
-    const ui = await $.ui.mount(mounted)
-    expect(await ui.find({ type: 'Image' })).toBeFalsy()
-    await ui.unmount()
-  }
+  const ui = await $.ui.mount(group('image/jpeg'))
+  expect(await ui.find({ type: 'Image' })).toBeFalsy()
+  await ui.unmount()
 })
 
 const row = (type: string, isExpanded: boolean) =>
@@ -350,39 +348,48 @@ const rowOf = (id: string, file_path: string) => {
   return { ...mounted, requestId: id, props: { ...mounted.props, tool_use_id: id, input: { file_path } } }
 }
 
-test('in an expanded group, draws all pictures side by side under the last read only', async ($, on) => {
+test('an expanded group draws its pictures side by side after its rows, which draw none', async ($, on) => {
   engine(on)
   const expanded = group('image/png', true)
   const calls = [call('v1', '/tmp/v-one.png'), call('v2', '/tmp/v-two.png'), call('v3', '/tmp/v-three.png')]
   const groupUi = await $.ui.mount({ ...expanded, props: { ...expanded.props, calls } })
-  expect(await groupUi.find({ type: 'Image' })).toBeFalsy()
+  expect(await groupUi.findAll({ type: 'Image' })).toHaveLength(3)
+  const links = await groupUi.findAll({ type: 'Link' })
+  expect(links.map(link => link.props.label)).toEqual(['v-one.png', 'v-two.png', 'v-three.png'])
+  expect((await groupUi.find({ type: 'Text', text: /engine/ }))?.text).toBe('engine')
   await groupUi.unmount()
 
-  for (const [id, path] of [['v1', '/tmp/v-one.png'], ['v2', '/tmp/v-two.png']] as const) {
-    const earlier = await $.ui.mount(rowOf(id, path))
-    expect(await earlier.find({ type: 'Image' })).toBeFalsy()
-    expect((await earlier.find({ type: 'Text', text: /engine/ }))?.text).toBe('engine')
-    await earlier.unmount()
+  for (const [id, path] of [['v1', '/tmp/v-one.png'], ['v2', '/tmp/v-two.png'], ['v3', '/tmp/v-three.png']] as const) {
+    const rowUi = await $.ui.mount(rowOf(id, path))
+    expect(await rowUi.find({ type: 'Image' })).toBeFalsy()
+    expect((await rowUi.find({ type: 'Text', text: /engine/ }))?.text).toBe('engine')
+    await rowUi.unmount()
   }
-
-  const last = await $.ui.mount(rowOf('v3', '/tmp/v-three.png'))
-  expect(await last.findAll({ type: 'Image' })).toHaveLength(3)
-  const links = await last.findAll({ type: 'Link' })
-  expect(links.map(link => link.props.label)).toEqual(['v-one.png', 'v-two.png', 'v-three.png'])
-  expect((await last.find({ type: 'Text', text: /engine/ }))?.text).toBe('engine')
-  await last.unmount()
 })
 
-test('keeps a lone read of an expanded group under its own row', async ($, on) => {
+test('an expanded group with one read draws it with its full path; its row draws none', async ($, on) => {
   engine(on)
   const expanded = group('image/png', true)
   const groupUi = await $.ui.mount({ ...expanded, props: { ...expanded.props, calls: [call('w1', '/tmp/w-one.png')] } })
+  expect(await groupUi.findAll({ type: 'Image' })).toHaveLength(1)
+  expect((await groupUi.find({ type: 'Link' }))?.props.label).toBe('/tmp/w-one.png')
   await groupUi.unmount()
 
-  const lone = await $.ui.mount(rowOf('w1', '/tmp/w-one.png'))
-  expect(await lone.findAll({ type: 'Image' })).toHaveLength(1)
-  expect((await lone.find({ type: 'Link' }))?.props.label).toBe('/tmp/w-one.png')
-  await lone.unmount()
+  const rowUi = await $.ui.mount(rowOf('w1', '/tmp/w-one.png'))
+  expect(await rowUi.find({ type: 'Image' })).toBeFalsy()
+  await rowUi.unmount()
+})
+
+test('an expanded group owns a read that is still running, so its row never draws it', async ($, on) => {
+  engine(on)
+  const expanded = group('image/png', true)
+  const running = { ...call('x1', '/tmp/x-one.png'), isRunning: true }
+  const groupUi = await $.ui.mount({ ...expanded, props: { ...expanded.props, calls: [running] } })
+  await groupUi.unmount()
+
+  const rowUi = await $.ui.mount(rowOf('x1', '/tmp/x-one.png'))
+  expect(await rowUi.find({ type: 'Image' })).toBeFalsy()
+  await rowUi.unmount()
 })
 
 test('converts a large photo again at 800 px when 1600 px is over 2 MiB, laid out at its own size', async ($, on) => {

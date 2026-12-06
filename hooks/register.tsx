@@ -302,27 +302,28 @@ const pictureGrid = ({ Box, Text, Image, Link }: ElementTable<'terminal'>, image
   )
 }
 
-// An expanded group draws each of its calls as a ToolUse row, and a row cannot tell which
-// group it is in. So the group notes, for every read it can draw, all of its pictures and
-// its last such read: that row draws them side by side, the earlier ones draw none.
-type TSharedGrid = { images: TReadImage[]; lastId: string }
-const sharedGrids = new Map<string, TSharedGrid>()
+// An expanded group draws each call as a ToolUse row, and Claude Code redraws those rows
+// on their own schedule, often before the group has seen them. So the group draws its
+// pictures itself, after its rows, and a read the group owns draws none under its row.
+// A read is owned from its tool.call on (it runs before its row is first drawn) and from
+// any group drawing that holds it (a resumed session's history raises no tool.call).
+const groupedReads = new Set<string>()
 
-const shareGrid = (ids: string[], grid: TSharedGrid) => {
-  for (const id of ids) {
-    sharedGrids.delete(id)
-    sharedGrids.set(id, grid)
-  }
-  while (sharedGrids.size > READ_PATHS_LIMIT) {
-    const oldest = sharedGrids.keys().next().value
-    if (oldest === undefined) break
-    sharedGrids.delete(oldest)
+const ownRead = (id: string) => {
+  groupedReads.delete(id)
+  groupedReads.add(id)
+  if (groupedReads.size > READ_PATHS_LIMIT) {
+    const oldest = groupedReads.values().next().value
+    if (oldest !== undefined) groupedReads.delete(oldest)
   }
 }
 
 export const register: Register = on => {
   on('ui.render', { component: 'ToolGroup' }, async ($, e, next) => {
     if (e.surface !== 'terminal') return next(e)
+    if (e.props.isExpanded) {
+      for (const call of e.props.calls) if (call.tool === 'Read' && call.tool_use_id) ownRead(call.tool_use_id)
+    }
 
     const reads = await Promise.all(
       e.props.calls.map(async call => {
@@ -336,14 +337,7 @@ export const register: Register = on => {
     if (drawn.length === 0) return next(e)
 
     const images = drawn.map(read => read.image)
-    if (e.props.isExpanded) {
-      // Noted before the rows draw: next(e) unfolds the group into them.
-      const ids = drawn.flatMap(read => (read.id ? [read.id] : []))
-      const lastId = ids.at(-1)
-      if (images.length > 1 && ids.length === drawn.length && lastId !== undefined) shareGrid(ids, { images, lastId })
-      return next(e)
-    }
-
+    // Collapsed, next(e) is the count line; expanded, it is the group's rows.
     const line = await next(e)
     const elements = $.ui.resolve(e)
     const { Box } = elements
@@ -357,29 +351,17 @@ export const register: Register = on => {
   })
 
   // An expanded group (--verbose, or ctrl+o outside fullscreen) draws each call as its own
-  // ToolUse row with the result inline, and no ToolResult is raised for it: draw the PNG
-  // under that row, or the group's pictures under its last read. Rows of a collapsed group
-  // and standalone results are handled above and below.
+  // ToolUse row with the result inline, and no ToolResult is raised for it. A read a group
+  // owns is drawn by that group, after its rows; any other expanded read row gets its picture
+  // under it. Collapsed groups and standalone results are handled above and below.
   on('ui.render', { component: 'ToolUse' }, async ($, e, next) => {
     const { tool, isExpanded, isRunning, isErrored, isInterrupted } = e.props
     if (e.surface !== 'terminal' || tool !== 'Read' || !isExpanded || isRunning || isErrored || isInterrupted) {
       return next(e)
     }
 
-    const shared = sharedGrids.get(e.props.tool_use_id)
-    if (shared) {
-      if (shared.lastId !== e.props.tool_use_id) return next(e)
-
-      const row = await next(e)
-      const elements = $.ui.resolve(e)
-      const { Box } = elements
-      return (
-        <Box flexDirection="column" gap={1}>
-          {row}
-          {pictureGrid(elements, shared.images, e.viewport)}
-        </Box>
-      )
-    }
+    // The group draws this read's picture, after its rows.
+    if (groupedReads.has(e.props.tool_use_id)) return next(e)
 
     const path = (e.props.input as { file_path?: string } | undefined)?.file_path
     const image = await readPicture($, e.props.output, path)
@@ -406,6 +388,7 @@ export const register: Register = on => {
   })
 
   on('tool.call', { tool: 'Read' }, ($, e, next) => {
+    ownRead(e.tool_use_id)
     readPaths.set(e.tool_use_id, e.file_path)
     if (readPaths.size > READ_PATHS_LIMIT) {
       const oldest = readPaths.keys().next().value
