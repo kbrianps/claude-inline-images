@@ -1,4 +1,4 @@
-import type { BuiltinToolResults, Register } from 'claude-code'
+import type { BuiltinToolResults, EngineInterface, Register } from 'claude-code'
 
 type TOutput = BuiltinToolResults['SendUserFile']
 type TReadOutput = BuiltinToolResults['Read']
@@ -52,10 +52,12 @@ const pngSize = (base64: string): TSize | null => {
   return { width: view.getUint32(16), height: view.getUint32(20) }
 }
 
+const isPng = (file: TAttachment) => /\.png$/i.test(file.path)
+
 const isDrawable = (file: TAttachment) =>
-  file.isImage &&
+  (file.isImage || SVG.test(file.path)) &&
   file.path.startsWith('/') &&
-  /\.png$/i.test(file.path) &&
+  (isPng(file) || CONVERTIBLE.test(file.path)) &&
   file.pathValidated !== false
 
 const hasError = (file: TAttachment) => Boolean(file.upload_error || file.partial_error)
@@ -85,7 +87,96 @@ const boxFor = ({ width, height }: TSize, maxColumns: number, maxRows = MAX_ROWS
   return { columns: Math.min(columns, 255), rows: Math.min(rows, 255) }
 }
 
-type TReadImage = { base64: string; size: TSize; path?: string }
+type TPng = { base64: string; size: TSize }
+type TReadImage = TPng & { path?: string }
+
+// Other formats are turned into a PNG by the host's own tools: sips for raster
+// formats, Quick Look for SVG. Both ship with macOS; elsewhere the engine's line stays.
+const CONVERTIBLE = /\.(jpe?g|gif|webp|heic|heif|tiff?|bmp|svg)$/i
+const SVG = /\.svg$/i
+const CONVERT_EDGE = 800
+const CONVERT_TIMEOUT_MS = 15_000
+
+const converted = new Map<string, Promise<TPng | null>>()
+let sequence = 0
+
+const run = async ($: EngineInterface, argv: string[]) => {
+  const { exitCode, stdout, stderr } = await $.process.run(argv, { timeoutMs: CONVERT_TIMEOUT_MS })
+  if (exitCode !== 0) throw new Error(`${argv[0]} exited ${exitCode}: ${stderr.trim().slice(0, 200)}`)
+  return stdout
+}
+
+// Width over height from the root <svg> tag: absolute width/height first, else the viewBox.
+const svgAspect = (text: string): number | null => {
+  const tag = /<svg\b[^>]*>/i.exec(text)?.[0]
+  if (!tag) return null
+
+  const attr = (name: string) => new RegExp(`\\s${name}\\s*=\\s*["']([^"']*)["']`, 'i').exec(tag)?.[1]?.trim()
+  const length = (value?: string) => (value && /^[\d.]+(px)?$/.test(value) ? parseFloat(value) : 0)
+  const width = length(attr('width'))
+  const height = length(attr('height'))
+  if (width > 0 && height > 0) return width / height
+
+  const [, , boxWidth = 0, boxHeight = 0] = (attr('viewBox') ?? '').split(/[\s,]+/).map(Number)
+  return boxWidth > 0 && boxHeight > 0 ? boxWidth / boxHeight : null
+}
+
+const convertToPng = async ($: EngineInterface, path: string): Promise<TPng | null> => {
+  if ((await $.session.machine()).sysname !== 'Darwin') return null
+
+  const { CLAUDE_PLUGIN_DATA: data } = await $.process.hookEnv()
+  const dir = `${data}/convert/${Date.now()}-${++sequence}`
+  const out = `${dir}/out.png`
+  await run($, ['mkdir', '-p', dir])
+
+  try {
+    if (SVG.test(path)) {
+      const aspect = svgAspect(await $.fs.read(path))
+      await run($, ['qlmanage', '-t', '-s', String(CONVERT_EDGE), '-o', dir, path])
+      const square = `${dir}/${path.split('/').pop()}.png`
+      // Quick Look pads the picture to a white square: a wide one at the top, a tall one
+      // centred across. sips reads a crop offset of 0 as none and centres, hence the 1.
+      if (aspect && aspect >= 1) {
+        const rows = String(Math.max(1, Math.round(CONVERT_EDGE / aspect)))
+        await run($, ['sips', '-c', rows, String(CONVERT_EDGE), '--cropOffset', '1', '0', square, '--out', out])
+      } else if (aspect) {
+        const columns = String(Math.max(1, Math.round(CONVERT_EDGE * aspect)))
+        await run($, ['sips', '-c', String(CONVERT_EDGE), columns, square, '--out', out])
+      } else {
+        await run($, ['mv', square, out])
+      }
+    } else {
+      const probe = await run($, ['sips', '-g', 'pixelWidth', '-g', 'pixelHeight', path])
+      const edge = Math.max(...[/pixelWidth: (\d+)/, /pixelHeight: (\d+)/].map(pattern => Number(pattern.exec(probe)?.[1] ?? 0)))
+      const shrink = edge > CONVERT_EDGE ? ['-Z', String(CONVERT_EDGE)] : []
+      await run($, ['sips', '-s', 'format', 'png', ...shrink, path, '--out', out])
+    }
+
+    const { base64 } = await $.fs.read(out, { as: 'bytes' })
+    const size = pngSize(base64)
+    return size && (base64.length * 3) / 4 <= MAX_INLINE_BYTES ? { base64, size } : null
+  } finally {
+    await $.process.run(['rm', '-rf', dir])
+  }
+}
+
+// One conversion per file version, shared by every render that asks while it runs.
+const pngOf = ($: EngineInterface, path: string, key: string) => {
+  let pending = converted.get(key)
+  if (!pending) {
+    pending = convertToPng($, path).catch(error => {
+      $.ui.log(`inline-images: could not convert ${path}: ${error}`, { to: 'debug' })
+      return null
+    })
+    converted.set(key, pending)
+    if (converted.size > CACHE_LIMIT) {
+      const oldest = converted.keys().next().value
+      if (oldest !== undefined) converted.delete(oldest)
+    }
+  }
+
+  return pending
+}
 
 const readImage = (output: unknown, path?: string): TReadImage | null => {
   const read = output as TReadOutput | undefined
@@ -101,16 +192,39 @@ const readImage = (output: unknown, path?: string): TReadImage | null => {
   return size ? { base64, size, path } : null
 }
 
+// A PNG read as is; a JPEG, GIF or WebP read, or an SVG read as text, converted from its file.
+const readPicture = async ($: EngineInterface, output: unknown, path?: string): Promise<TReadImage | null> => {
+  const png = readImage(output, path)
+  if (png || !path?.startsWith('/') || !CONVERTIBLE.test(path)) return png
+
+  const read = output as TReadOutput | undefined
+  let key: string
+  if (read?.type === 'image') {
+    key = `${path}:${read.file.originalSize}`
+  } else if (read?.type === 'text' && SVG.test(path)) {
+    const stat = await $.fs.stat(path).catch(() => null)
+    if (!stat) return null
+    key = `${path}:${stat.mtimeMs}:${stat.size}`
+  } else {
+    return null
+  }
+
+  const picture = await pngOf($, path, key)
+  return picture ? { ...picture, path } : null
+}
+
 export const register: Register = on => {
   on('ui.render', { component: 'ToolGroup' }, async ($, e, next) => {
     if (e.surface !== 'terminal' || e.props.isExpanded) return next(e)
 
-    const images = e.props.calls.flatMap(call => {
-      if (call.tool !== 'Read' || call.isRunning || call.isErrored || call.isInterrupted) return []
-      const path = (call.input as { file_path?: string } | undefined)?.file_path
-      const image = readImage(call.output, path)
-      return image ? [image] : []
-    })
+    const reads = await Promise.all(
+      e.props.calls.map(call => {
+        if (call.tool !== 'Read' || call.isRunning || call.isErrored || call.isInterrupted) return null
+        const path = (call.input as { file_path?: string } | undefined)?.file_path
+        return readPicture($, call.output, path)
+      }),
+    )
+    const images = reads.filter(image => image !== null)
     if (images.length === 0) return next(e)
 
     const line = await next(e)
@@ -156,7 +270,7 @@ export const register: Register = on => {
     }
 
     const path = (e.props.input as { file_path?: string } | undefined)?.file_path
-    const image = readImage(e.props.output, path)
+    const image = await readPicture($, e.props.output, path)
     if (!image) return next(e)
 
     const row = await next(e)
@@ -196,7 +310,7 @@ export const register: Register = on => {
       return next(e)
     }
 
-    const image = readImage(e.props.output, readPaths.get(e.props.tool_use_id))
+    const image = await readPicture($, e.props.output, readPaths.get(e.props.tool_use_id))
     if (!image) return next(e)
 
     const viewportColumns = e.viewport?.columns ?? READ_MAX_COLUMNS + MARGIN
@@ -227,12 +341,18 @@ export const register: Register = on => {
     const attachments = output?.attachments ?? []
     if (!output || output.display === 'attach' || attachments.some(hasError)) return next(e)
 
-    const images = attachments.filter(isDrawable)
-    if (images.length === 0) return next(e)
+    const candidates = attachments.filter(isDrawable)
+    if (candidates.length === 0) return next(e)
 
-    for (const image of images) {
+    for (const image of candidates) {
       const key = cacheKey(image)
       if (pictures.has(key)) continue
+
+      if (!isPng(image)) {
+        const picture = await pngOf($, image.path, key)
+        remember(key, { size: picture?.size ?? null, png: picture?.base64 ?? null })
+        continue
+      }
 
       const original = image.scaled
         ? { width: image.scaled.original_width, height: image.scaled.original_height }
@@ -252,6 +372,10 @@ export const register: Register = on => {
         remember(key, { size: original, png: null })
       }
     }
+
+    // A PNG too large to hold is drawn from its path; a converted format only from its PNG.
+    const images = candidates.filter(image => isPng(image) || pictures.get(cacheKey(image))?.png)
+    if (images.length === 0) return next(e)
 
     const viewportColumns = e.viewport?.columns ?? MAX_COLUMNS + MARGIN
     const maxColumns = Math.max(10, Math.min(MAX_COLUMNS, viewportColumns - MARGIN))

@@ -41,11 +41,11 @@ test('leaves every other surface to the engine', async ($, on) => {
   await ui.unmount()
 })
 
-test('leaves downloads, other formats and failed sends to the engine', async ($, on) => {
+test('leaves downloads, non-images and failed sends to the engine', async ($, on) => {
   engine(on)
   const cases = [
     { display: 'attach', attachments: [png] },
-    { attachments: [{ ...png, path: '/tmp/photo.jpg' }] },
+    { attachments: [{ ...png, path: '/tmp/notes.txt', isImage: false }] },
     { attachments: [{ ...png, upload_error: 'too large' }] },
   ]
 
@@ -85,7 +85,7 @@ test('draws a PNG that Claude read, in any session', async ($, on) => {
   await ui.unmount()
 })
 
-test('leaves a JPEG that Claude read to the engine', async ($, on) => {
+test('leaves a JPEG read whose path is unknown to the engine', async ($, on) => {
   engine(on)
   const ui = await $.ui.mount(read('image/jpeg'))
 
@@ -170,14 +170,14 @@ test('leaves a collapsed Read row and a JPEG row to the engine', async ($, on) =
   }
 })
 
-const call = (id: string, file_path: string) => ({
+const call = (id: string, file_path: string, output: unknown = read('image/png').props.output) => ({
   tool_use_id: id,
   tool: 'Read',
   input: { file_path },
   isRunning: false,
   isErrored: false,
   isInterrupted: false,
-  output: read('image/png').props.output,
+  output,
 })
 
 test('lays several reads of one group side by side, each labelled by file name', async ($, on) => {
@@ -201,5 +201,96 @@ test('keeps the full path under a lone read', async ($, on) => {
   const ui = await $.ui.mount(group('image/png'))
 
   expect((await ui.find({ type: 'Link' }))?.props.label).toBe('/tmp/test.png')
+  await ui.unmount()
+})
+
+const SVG_TEXT = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 150"><rect width="300" height="150"/></svg>'
+
+// The host the converter talks to: macOS by default, every command succeeding unless `fail`.
+const host = (on: On, { sysname = 'Darwin', fail = false } = {}) => {
+  const runs: string[][] = []
+  on('ui.log', () => ({ value: undefined }))
+  on('session.machine', () => ({ value: { sysname, release: '25.6.0', machine: 'arm64', packageManagers: [], runtimes: [] } }))
+  on('process.hookEnv', () => ({ value: { CLAUDE_PLUGIN_DATA: '/data' } }))
+  on('process.run', ($, e) => {
+    runs.push([...e.argv])
+    const failed = fail && e.argv[0] !== 'mkdir' && e.argv[0] !== 'rm'
+    const stdout = e.argv[1] === '-g' ? '  pixelWidth: 4000\n  pixelHeight: 3000\n' : ''
+    return { value: { exitCode: failed ? 1 : 0, stdout, stderr: failed ? 'no' : '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  on('fs.read', ($, e) => ({ value: e.as === 'bytes' ? { base64: TINY_PNG } : SVG_TEXT }))
+  on('fs.stat', () => ({ value: { kind: 'file', size: SVG_TEXT.length, mtimeMs: 1, isLink: false } as const }))
+  return runs
+}
+
+const groupOf = (...calls: ReturnType<typeof call>[]) => {
+  const mounted = group('image/png')
+  return { ...mounted, props: { ...mounted.props, calls } }
+}
+
+const jpegRead = (id: string, file_path: string) => call(id, file_path, read('image/jpeg').props.output)
+
+const svgRead = (id: string, file_path: string) =>
+  call(id, file_path, { type: 'text', file: { filePath: file_path, content: SVG_TEXT, numLines: 1, startLine: 1, totalLines: 1 } })
+
+test('converts a JPEG read with sips, shrunk to 800 px, and draws it', async ($, on) => {
+  engine(on)
+  const runs = host(on)
+  const ui = await $.ui.mount(groupOf(jpegRead('j1', '/tmp/photo-1.jpg')))
+
+  expect(await ui.find({ type: 'Image' })).toBeTruthy()
+  const convert = runs.find(argv => argv[0] === 'sips' && argv[1] === '-s')
+  expect(convert?.slice(0, 7)).toEqual(['sips', '-s', 'format', 'png', '-Z', '800', '/tmp/photo-1.jpg'])
+  expect(runs.at(-1)?.slice(0, 2)).toEqual(['rm', '-rf'])
+  await ui.unmount()
+})
+
+test('renders an SVG read with Quick Look, cropped to its own aspect', async ($, on) => {
+  engine(on)
+  const runs = host(on)
+  const ui = await $.ui.mount(groupOf(svgRead('s1', '/tmp/logo-1.svg')))
+
+  expect(await ui.find({ type: 'Image' })).toBeTruthy()
+  expect(runs.some(argv => argv[0] === 'qlmanage' && argv.includes('/tmp/logo-1.svg'))).toBe(true)
+  const crop = runs.find(argv => argv[0] === 'sips' && argv[1] === '-c')
+  expect(crop?.slice(0, 6)).toEqual(['sips', '-c', '400', '800', '--cropOffset', '1'])
+  await ui.unmount()
+})
+
+test('mixes converted and PNG reads in one grid', async ($, on) => {
+  engine(on)
+  host(on)
+  const ui = await $.ui.mount(groupOf(call('p2', '/tmp/a-2.png'), jpegRead('j2', '/tmp/b-2.jpg'), svgRead('s2', '/tmp/c-2.svg')))
+
+  expect(await ui.findAll({ type: 'Image' })).toHaveLength(3)
+  await ui.unmount()
+})
+
+test('leaves other formats to the engine off macOS or when conversion fails', async ($, on) => {
+  engine(on)
+  const runs = host(on, { sysname: 'Linux' })
+  const ui = await $.ui.mount(groupOf(jpegRead('j3', '/tmp/photo-3.jpg')))
+
+  expect(await ui.find({ type: 'Image' })).toBeFalsy()
+  expect(runs).toHaveLength(0)
+  await ui.unmount()
+})
+
+test('leaves a read to the engine when sips fails', async ($, on) => {
+  engine(on)
+  host(on, { fail: true })
+  const ui = await $.ui.mount(groupOf(jpegRead('j4', '/tmp/photo-4.jpg')))
+
+  expect(await ui.find({ type: 'Image' })).toBeFalsy()
+  await ui.unmount()
+})
+
+test('draws a JPEG Claude sends, converted', async ($, on) => {
+  engine(on)
+  host(on)
+  const ui = await $.ui.mount(result({ attachments: [{ ...png, path: '/tmp/photo-5.jpg' }] }))
+
+  expect(await ui.find({ type: 'Image' })).toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: /engine/ })).toBeFalsy()
   await ui.unmount()
 })
