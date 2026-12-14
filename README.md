@@ -7,6 +7,8 @@ A Claude Code mod that draws PNG images right in your terminal, instead of a one
 
 Each image has its path below it as a link: click it to open the file in your system image viewer.
 
+Click an image to open it large, over the whole window. The left and right arrows (or `h` and `l`, or the Previous and Next buttons) go through every image shown in the session; Esc or `q` closes it. Clicks need Claude Code's fullscreen layout; on the main screen layout use the path link.
+
 ![Before and after: a PNG Claude reads, drawn inline in Ghostty](assets/demo.gif)
 
 ## Install

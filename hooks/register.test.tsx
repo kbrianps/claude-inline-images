@@ -1,5 +1,6 @@
 import type { On } from 'claude-code'
 import { expect, test } from 'claude-code/testing'
+import type { Engine } from 'claude-code/testing'
 
 const result = (output: unknown, surface: 'terminal' | 'desktop' = 'terminal') =>
   ({
@@ -132,4 +133,90 @@ test('leaves an expanded group and a JPEG read to the engine', async ($, on) => 
     expect(await ui.find({ type: 'Image' })).toBeFalsy()
     await ui.unmount()
   }
+})
+
+const readAt = (id: string) => {
+  const mounted = read('image/png')
+  return { ...mounted, requestId: id, props: { ...mounted.props, tool_use_id: id } } as const
+}
+
+const viewer = (surface: 'terminal' | 'desktop' = 'desktop') =>
+  ({
+    plugin: 'inline-images',
+    component: 'Pane',
+    requestId: 'image-viewer',
+    surface,
+    props: {
+      title: 'Image',
+      isFocused: true,
+      bodyColumns: 120,
+      placement: 'full',
+      scroll: { offset: 0, bodyRows: 40 },
+      view: {},
+    },
+  }) as const
+
+const readTwo = async ($: Engine, on: On) => {
+  engine(on)
+  on('tool.call', () => ({ result: {} }))
+  for (const [id, path] of [['toolu_a', '/tmp/a.png'], ['toolu_b', '/tmp/b.png']] as const) {
+    await $.tool.call({ tool: 'Read', tool_use_id: id, file_path: path })
+    const ui = await $.ui.mount(readAt(id))
+    await ui.unmount()
+  }
+}
+
+test('a click on an image opens the viewer full screen', async ($, on) => {
+  const opened: unknown[] = []
+  on('ui.open', (_, e) => {
+    opened.push(e)
+    return { value: { isPlaced: true } }
+  })
+  await readTwo($, on)
+  const ui = await $.ui.mount(readAt('toolu_a'))
+
+  await $.ui.press({ plugin: 'inline-images', key: 'view:read:/tmp/a.png:' + TINY_PNG.length })
+  expect(opened).toEqual([
+    expect.objectContaining({ id: 'image-viewer', placement: 'full', focus: true, closeOnEscape: true }),
+  ])
+  await ui.unmount()
+})
+
+test('the viewer pages through the images with Next and Previous', async ($, on) => {
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  await readTwo($, on)
+  const thumb = await $.ui.mount(readAt('toolu_a'))
+  await $.ui.press({ plugin: 'inline-images', key: 'view:read:/tmp/a.png:' + TINY_PNG.length })
+  await thumb.unmount()
+
+  const ui = await $.ui.mount(viewer())
+  expect((await ui.find({ type: 'Text', text: /\/ 2/ }))?.text).toBe('1 / 2  a.png')
+
+  await $.ui.press({ plugin: 'inline-images', key: 'next' })
+  expect((await ui.find({ type: 'Text', text: /\/ 2/ }))?.text).toBe('2 / 2  b.png')
+
+  await $.ui.press({ plugin: 'inline-images', key: 'next' })
+  expect((await ui.find({ type: 'Text', text: /\/ 2/ }))?.text).toBe('2 / 2  b.png')
+
+  await $.ui.press({ plugin: 'inline-images', key: 'previous' })
+  expect((await ui.find({ type: 'Text', text: /\/ 2/ }))?.text).toBe('1 / 2  a.png')
+  await ui.unmount()
+})
+
+test('the arrow keys page the viewer', async ($, on) => {
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  await readTwo($, on)
+  const thumb = await $.ui.mount(readAt('toolu_a'))
+  await $.ui.press({ plugin: 'inline-images', key: 'view:read:/tmp/a.png:' + TINY_PNG.length })
+  await thumb.unmount()
+
+  const ui = await $.ui.mount(viewer('terminal'))
+  expect((await ui.find({ type: 'Text', text: /\/ 2/, in: 'keys' }))?.text).toBe('1 / 2  a.png')
+
+  await ui.key({ key: 'right' })
+  expect((await ui.find({ type: 'Text', text: /\/ 2/, in: 'keys' }))?.text).toBe('2 / 2  b.png')
+
+  await ui.key({ key: 'left' })
+  expect((await ui.find({ type: 'Text', text: /\/ 2/, in: 'keys' }))?.text).toBe('1 / 2  a.png')
+  await ui.unmount()
 })
